@@ -51,6 +51,10 @@ PROPUESTAS = [
     ("Propuesta 2", 0.5, 0.5),
     ("Propuesta 3", 0.1, 0.9),
 ]
+# Tolerancia escalonada (igual que el modelo anterior): todas las propuestas deben
+# quedar dentro de la tolerancia más baja que se pueda alcanzar.
+TOLERANCIAS = [0.10, 0.15, 0.20, 0.25, 0.30, 0.40, 0.50, 0.65, 0.80, 0.99, 1.50, 2.00]
+PENALIZACION_TOLERANCIA = 1000.0  # costo por cada shop fuera de la tolerancia
 EPS_MOVIMIENTO = 1e-3  # desempate: en igualdad de balance, prefiere no mover
 
 COLORES = [  # paleta Tableau (la misma que usaba matplotlib)
@@ -199,10 +203,10 @@ class Balanceador:
         desv_max = max(abs(v - t) for v in c.values()) / t if t else 0.0
         # solo cuenta áreas con polígono y con vecinos (las aisladas no pueden ser contiguas)
         conectables = [a for a in self.areas if a not in self.fijas and self.vecinos.get(a)]
-        discontinuos = sum(
-            1 for b in self.elegibles
+        discontinuos = [
+            b for b in self.elegibles
             if contar_componentes({a for a in conectables if asig[a] == b}, self.vecinos) > 1
-        )
+        ]
         return {
             "desviacion_max": desv_max,
             "movimientos": self.movimientos(asig),
@@ -211,7 +215,8 @@ class Balanceador:
         }
 
     # -- búsqueda ---------------------------------------------------------
-    def resolver(self, inicial, w1, w2, previas=(), tiempo_max=40.0, max_sin_mejora=200):
+    def resolver(self, inicial, w1, w2, previas=(), tiempo_max=40.0, max_sin_mejora=200,
+                 tolerancia=None):
         """
         Devuelve la mejor asignación encontrada (distinta a las 'previas') o None.
         Movimiento permitido: pasar un área al BD de un área vecina, si el BD de
@@ -231,8 +236,16 @@ class Balanceador:
         # Desviación = suma de |shops - target| + la mayor desviación individual.
         # El segundo término hace lo que hacía la tolerancia escalonada del modelo
         # anterior: evita que un solo BD quede muy lejos del target.
+        # Si hay tolerancia, cada shop por encima de target*(1±tol) se penaliza fuerte,
+        # así el motor primero cumple la tolerancia y después optimiza lo demás.
+        limite = tolerancia * t if tolerancia is not None else float("inf")
+
+        def exceso(d):
+            return PENALIZACION_TOLERANCIA * max(0.0, d - limite)
+
         def desviacion(c):
-            return sum(abs(c[b] - t) for b in self.elegibles) + max(abs(c[b] - t) for b in self.elegibles)
+            d = [abs(c[b] - t) for b in self.elegibles]
+            return sum(d) + max(d) + sum(exceso(x) for x in d)
 
         def costo_total():
             return w1 * desviacion(carga) + w_mov * self.movimientos(asig)
@@ -265,7 +278,9 @@ class Balanceador:
                     nuevo_max = max(nueva_p, nueva_q, max(
                         (v for b, v in desv_ind.items() if b != p and b != q), default=0.0))
                     d_dev = (nueva_p - desv_ind[p] + nueva_q - desv_ind[q]
-                             + nuevo_max - max_actual)
+                             + nuevo_max - max_actual
+                             + exceso(nueva_p) - exceso(desv_ind[p])
+                             + exceso(nueva_q) - exceso(desv_ind[q]))
                     d_mov = 0
                     if a not in self.sin_costo:
                         # salir del BD original suma 1 movimiento; volver a él resta 1
@@ -527,9 +542,17 @@ def ejecutar_trabajo(job_id, token, cfg):
                             fijas=set(sin_poligono), sin_costo=sin_costo)
 
         resultados, resumen_txt, previas = {}, [], []
-        for nombre, w1, w2 in PROPUESTAS:
-            sol = motor.resolver(inicial, w1, w2, previas=previas,
+        tolerancia = None
+        for k, (nombre, w1, w2) in enumerate(PROPUESTAS):
+            sol = motor.resolver(inicial, w1, w2, previas=previas, tolerancia=tolerancia,
                                  tiempo_max=TIEMPO_POR_PROPUESTA, max_sin_mejora=MAX_ITER_SIN_MEJORA)
+            if k == 0 and sol is not None:
+                # La Propuesta 1 (solo balance) dice qué tolerancia es alcanzable;
+                # las otras dos deben respetarla.
+                d1 = motor.resumen(sol)["desviacion_max"]
+                tolerancia = next((x for x in TOLERANCIAS if d1 <= x + 1e-9), None)
+                if tolerancia is not None:
+                    resumen_txt.append(f"tolerancia ±{tolerancia:.0%}")
             if sol is None:
                 resultados[nombre] = None
                 resumen_txt.append(f"{nombre[-1]}: sin propuesta distinta")
@@ -540,6 +563,8 @@ def ejecutar_trabajo(job_id, token, cfg):
             print(f"{nombre}: desv. máx {r['desviacion_max']:.1%}, movimientos {r['movimientos']}, "
                   f"cargas {r['cargas']}")
             resumen_txt.append(f"P{nombre[-1]}: ±{r['desviacion_max']:.0%}, {r['movimientos']} mov")
+            if tolerancia is not None and r["desviacion_max"] > tolerancia + 1e-9:
+                avisos.append(f"{nombre} no logró quedar dentro de ±{tolerancia:.0%}")
 
         avisar(f"⏳ 4/5 Escribiendo resultados… (inició {hora()})")
         # --- Summary: columnas Propuesta 1..3 (se ubican por encabezado) ---
@@ -617,12 +642,13 @@ def ejecutar_trabajo(job_id, token, cfg):
         hoja.update(values=[[f'=HYPERLINK("{enlace}", "{texto_link}")']], range_name="H7", raw=False)
 
         if sin_poligono:
-            avisos.append(f"{len(sin_poligono)} área(s) no están en el KML y se quedaron con su BD")
+            avisos.append(f"área(s) que no están en el KML (se quedaron con su BD): {', '.join(sin_poligono[:5])}")
         if sin_vecinos:
-            avisos.append(f"{len(sin_vecinos)} área(s) del KML no tocan a ninguna otra")
-        discont = [n for n, _, _ in PROPUESTAS if resultados[n] and motor.resumen(resultados[n])["bds_discontinuos"]]
-        if discont:
-            avisos.append("algunos territorios ya venían partidos y no se pudieron unir")
+            avisos.append(f"área(s) del KML que no tocan a ninguna otra: {', '.join(sin_vecinos[:5])}")
+        partidos = sorted({b for n, _, _ in PROPUESTAS if resultados[n]
+                           for b in motor.resumen(resultados[n])["bds_discontinuos"]})
+        if partidos:
+            avisos.append(f"BD(s) con territorio en más de un pedazo (ya venía así o hay islas en el mapa): {', '.join(partidos)}")
         mensaje = f"✅ Listo {hora()} · " + " · ".join(resumen_txt)
         if avisos:
             mensaje += " · ⚠️ " + "; ".join(avisos)
