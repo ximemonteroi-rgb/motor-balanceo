@@ -13,6 +13,8 @@ la asignación actual, respeta la contigüidad y tiene un tiempo máximo. Así
 termina en pocos minutos incluso en el plan Free de Render (0.1 CPU).
 """
 import io
+import unicodedata
+import xml.etree.ElementTree as ET
 from html import escape
 import os
 import re
@@ -34,7 +36,7 @@ from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
 from gspread.utils import rowcol_to_a1
-from shapely.geometry import Polygon
+from shapely.geometry import MultiPolygon, Polygon
 from shapely.validation import make_valid
 
 app = Flask(__name__)
@@ -62,6 +64,7 @@ COLUMNAS_NBH = ("NBH", "NBH Updated")  # nombres aceptados para la columna de ne
 EPS_MOVIMIENTO = 1e-3  # desempate: en igualdad de balance, prefiere no mover
 
 GRIS_FUERA = "#bdbdbd"
+BORDE_BARRIO = "#222222"
 COLORES = [  # paleta Tableau (la misma que usaba matplotlib)
     "#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd",
     "#8c564b", "#e377c2", "#7f7f7f", "#bcbd22", "#17becf",
@@ -335,7 +338,10 @@ class Balanceador:
         limite = tolerancia * t if tolerancia is not None else float("inf")
 
         def exceso(d):
-            return PENALIZACION_TOLERANCIA * max(0.0, d - limite)
+            # lineal + cuadrático: el término cuadrático le da "pendiente" a la búsqueda para
+            # que pueda pasar shops en cadena (BD muy bajo <- vecino <- vecino del vecino)
+            e = max(0.0, d - limite)
+            return PENALIZACION_TOLERANCIA * (e + e * e)
 
         def costo_total():
             d = [abs(carga[b] - t) for b in self.elegibles]
@@ -383,15 +389,36 @@ class Balanceador:
                             for a in grupo if a not in self.sin_costo)
                 return d_tol + PENALIZACION_NBH * d_nbh + w1 * d_dev + w_mov * d_mov
 
-            # (a) mover un área al BD de un área vecina
+            # (a) mover un área al BD de un área vecina. Si quitarla partiría el territorio
+            #     de p, se mueve junto con el pedazo chico que quedaría suelto (así un BD
+            #     encerrado puede crecer a través de un "cuello" del vecino).
             for a in movibles:
                 p = asig[a]
                 if len(miembros[p]) <= 1:
                     continue
                 destinos = {asig[v] for v in self.vecinos[a]}
                 destinos.discard(p)
+                if not destinos:
+                    continue
+                grupo = (a,)
+                resto = miembros[p] - {a}
+                if contar_componentes(resto, self.vecinos) > comps[p]:
+                    pedazos = componentes(resto, self.vecinos)
+                    # pedazos que quedaron sueltos por quitar 'a' (los que tocan 'a')
+                    sueltos = [pz for pz in pedazos if any(v in pz for v in self.vecinos[a])]
+                    if len(sueltos) < 2:
+                        continue
+                    con_fija = [pz for pz in sueltos if pz & self.fijas]
+                    if len(con_fija) > 1:
+                        continue  # dos raíces/áreas fijas quedarían separadas
+                    conserva = con_fija[0] if con_fija else max(
+                        sueltos, key=lambda pz: (sum(self.shops[x] for x in pz), len(pz)))
+                    extra = set().union(*(pz for pz in sueltos if pz is not conserva))
+                    if len(extra) + 1 > max(3, len(miembros[p]) // 2):
+                        continue  # no mover medio territorio de una vez
+                    grupo = (a,) + tuple(sorted(extra))
                 for q in destinos:
-                    candidatos.append((evaluar((a,), p, q), a, q, p, (a,)))
+                    candidatos.append((evaluar(grupo, p, q), a, q, p, grupo))
 
             # (b) mover en bloque todas las áreas que p tiene en un NBH compartido al
             #     otro BD de ese NBH (así un NBH puede quedar con un solo BD)
@@ -460,56 +487,167 @@ def solo_digitos(x):
     return re.sub(r"[^0-9]", "", str(x))
 
 
+def clave_nombre(x):
+    """Nombre normalizado para comparar: sin acentos, mayúsculas, solo letras y números.
+    'BD Area 35B' y 'BDArea35B' -> 'BDAREA35B'."""
+    texto = unicodedata.normalize("NFKD", str(x))
+    texto = "".join(ch for ch in texto if not unicodedata.combining(ch))
+    return re.sub(r"[^A-Z0-9]", "", texto.upper())
+
+
+def _etiqueta(elem):
+    return elem.tag.rsplit("}", 1)[-1]
+
+
+def _leer_coordenadas(texto):
+    puntos = []
+    for par in (texto or "").split():
+        partes = par.split(",")
+        if len(partes) >= 2:
+            try:
+                puntos.append((float(partes[0]), float(partes[1])))
+            except ValueError:
+                pass
+    return puntos
+
+
+def _geometria_placemark(pm):
+    """Todas las partes (<Polygon>) del placemark, con sus huecos."""
+    partes = []
+    for poly in (e for e in pm.iter() if _etiqueta(e) == "Polygon"):
+        exterior, huecos = None, []
+        for borde in poly:
+            tipo = _etiqueta(borde)
+            if tipo not in ("outerBoundaryIs", "innerBoundaryIs"):
+                continue
+            coords = next((e for e in borde.iter() if _etiqueta(e) == "coordinates"), None)
+            anillo = _leer_coordenadas(coords.text if coords is not None else "")
+            if len(anillo) < 3:
+                continue
+            if tipo == "outerBoundaryIs":
+                exterior = anillo
+            else:
+                huecos.append(anillo)
+        if exterior:
+            partes.append(Polygon(exterior, huecos))
+    if not partes:
+        return None
+    geom = partes[0] if len(partes) == 1 else MultiPolygon(partes)
+    return geom if geom.is_valid else make_valid(geom)
+
+
+PATRON_CARPETA_BARRIOS = re.compile(r"nbh|barrio|neighbo", re.IGNORECASE)
+
+
 def leer_kml(contenido):
-    bloques = re.split(r"<[Pp]lacemark>", contenido)
-    datos = []
-    for bloque in bloques[1:]:
-        m_id = re.search(r'<Data name="bd_area_id">\s*<value>(.*?)</value>', bloque, re.IGNORECASE | re.DOTALL)
-        m_nom = re.search(r'<Data name="bd_area_name">\s*<value>(.*?)</value>', bloque, re.IGNORECASE | re.DOTALL)
-        if not m_nom:
-            m_nom = re.search(r"<name>(.*?)</name>", bloque, re.IGNORECASE)
-        clean_id = solo_digitos(m_id.group(1)) if m_id else ""
-        clean_name = solo_digitos(m_nom.group(1)) if m_nom else ""
-        nombre = re.sub(r"<!\[CDATA\[|\]\]>", "", m_nom.group(1)).strip() if m_nom else ""
-        coords = []
-        m_coords = re.search(r"<coordinates>(.*?)</coordinates>", bloque, re.IGNORECASE | re.DOTALL)
-        if m_coords:
-            for par in m_coords.group(1).strip().split():
-                partes = par.split(",")
-                if len(partes) >= 2:
-                    try:
-                        coords.append((float(partes[0]), float(partes[1])))
-                    except ValueError:
-                        pass
-        if len(coords) >= 3 and (clean_id or clean_name):
-            if coords[0] != coords[-1]:
-                coords.append(coords[0])
-            datos.append({"KML_ID": clean_id, "KML_Name_Num": clean_name, "KML_Nombre": nombre,
-                          "geometry": Polygon(coords)})
-    if not datos:
-        raise ErrorUsuario("El KML no tiene polígonos válidos.")
-    return gpd.GeoDataFrame(datos, crs="EPSG:4326")
+    """
+    Lee el KML y separa:
+      - áreas: placemarks de BD Areas (con su ID, nombre y todas sus partes y huecos)
+      - barrios: placemarks dentro de una carpeta cuyo nombre diga NBH / Barrio / Neighborhood
+    Devuelve (gdf_areas, gdf_barrios).
+    """
+    try:
+        raiz = ET.fromstring(contenido.encode("utf-8") if isinstance(contenido, str) else contenido)
+    except ET.ParseError as e:
+        raise ErrorUsuario(f"El KML no se pudo leer (archivo dañado o no es KML): {e}")
+
+    areas, barrios = [], []
+
+    def recorrer(elem, carpetas):
+        tipo = _etiqueta(elem)
+        if tipo == "Placemark":
+            nombre_pm = next((c.text or "" for c in elem if _etiqueta(c) == "name"), "").strip()
+            datos = {}
+            for d in elem.iter():
+                t = _etiqueta(d)
+                if t == "Data":
+                    valor = next((v.text or "" for v in d if _etiqueta(v) == "value"), "")
+                    datos[d.get("name", "").strip().lower()] = valor.strip()
+                elif t == "SimpleData":
+                    datos[d.get("name", "").strip().lower()] = (d.text or "").strip()
+            geom = _geometria_placemark(elem)
+            if geom is None:
+                return
+            if any(PATRON_CARPETA_BARRIOS.search(c) for c in carpetas):
+                barrios.append({"Barrio": nombre_pm or "sin nombre", "geometry": geom})
+                return
+            nombre = datos.get("bd_area_name") or nombre_pm
+            if not (datos.get("bd_area_id") or nombre):
+                return
+            areas.append({
+                "KML_ID": solo_digitos(datos.get("bd_area_id", "")),
+                "KML_Nombre": nombre,
+                "KML_Clave": clave_nombre(nombre),
+                "KML_Num": solo_digitos(nombre),
+                "geometry": geom,
+            })
+            return
+        if tipo == "Folder":
+            nombre_carpeta = next((c.text or "" for c in elem if _etiqueta(c) == "name"), "")
+            carpetas = carpetas + [nombre_carpeta]
+        for hijo in elem:
+            recorrer(hijo, carpetas)
+
+    recorrer(raiz, [])
+    if not areas:
+        raise ErrorUsuario("El KML no tiene polígonos de BD Areas válidos.")
+    gdf_barrios = gpd.GeoDataFrame(barrios, geometry="geometry", crs="EPSG:4326") if barrios else None
+    return gpd.GeoDataFrame(areas, geometry="geometry", crs="EPSG:4326"), gdf_barrios
 
 
 def cruzar_kml(gdf_kml, df):
     """
-    Une polígonos con las áreas de la hoja por ID; si no cruza nada, por número del nombre.
-    Devuelve (áreas cruzadas, polígonos del KML que no están en la tabla).
+    Une cada área de la tabla con UN solo polígono del KML, área por área:
+      1. por ID (bd_area_id del KML contra BD Area ID de la tabla)
+      2. por nombre completo (BD Area / BD Area ID contra el nombre del polígono)
+      3. por el número del nombre, solo si ese número no se repite en ninguno de los dos lados
+    Si una llave coincide con más de un polígono o más de un área, no se adivina: se reporta.
+    Devuelve (áreas cruzadas, polígonos del KML que no están en la tabla, avisos).
     """
-    gdf_kml = gdf_kml.copy()
-    gdf_kml["_kml_idx"] = range(len(gdf_kml))
-    df = df.copy()
-    df["Sheets_ID"] = df["BD Area ID"].map(solo_digitos)
-    df["Sheets_Name_Num"] = df["BD Area"].map(solo_digitos) if "BD Area" in df.columns else ""
-    gdf = gdf_kml[gdf_kml["KML_ID"] != ""].merge(df, left_on="KML_ID", right_on="Sheets_ID", how="inner")
-    if len(gdf) == 0:
-        gdf = gdf_kml[gdf_kml["KML_Name_Num"] != ""].merge(
-            df, left_on="KML_Name_Num", right_on="Sheets_Name_Num", how="inner")
-    gdf = gdf.drop_duplicates(subset="BD Area ID").reset_index(drop=True)
-    gdf["geometry"] = gdf["geometry"].apply(lambda g: g if g.is_valid else make_valid(g))
-    fuera = gdf_kml[~gdf_kml["_kml_idx"].isin(set(gdf["_kml_idx"]))].copy()
-    fuera["geometry"] = fuera["geometry"].apply(lambda g: g if g.is_valid else make_valid(g))
-    return gdf, fuera.reset_index(drop=True)
+    kml = gdf_kml.copy().reset_index(drop=True)
+    kml["_kml_idx"] = range(len(kml))
+    tiene_nombre = "BD Area" in df.columns
+    asignado = {}   # BD Area ID -> _kml_idx
+    usados = set()
+    ambiguos = set()
+
+    def emparejar(col_kml, llave_tabla):
+        por_kml = defaultdict(list)
+        for i, k in zip(kml["_kml_idx"], kml[col_kml]):
+            if k and i not in usados:
+                por_kml[k].append(i)
+        por_tabla = defaultdict(list)
+        for _, row in df.iterrows():
+            a = row["BD Area ID"]
+            k = llave_tabla(row)
+            if k and a not in asignado:
+                por_tabla[k].append(a)
+        for k in set(por_kml) & set(por_tabla):
+            if len(por_kml[k]) == 1 and len(por_tabla[k]) == 1:
+                asignado[por_tabla[k][0]] = por_kml[k][0]
+                usados.add(por_kml[k][0])
+            else:
+                ambiguos.update(por_tabla[k])
+
+    emparejar("KML_ID", lambda r: solo_digitos(r["BD Area ID"]))
+    if tiene_nombre:
+        emparejar("KML_Clave", lambda r: clave_nombre(r["BD Area"]))
+    emparejar("KML_Clave", lambda r: clave_nombre(r["BD Area ID"]))
+    if tiene_nombre:
+        emparejar("KML_Num", lambda r: solo_digitos(r["BD Area"]))
+
+    filas = df[df["BD Area ID"].isin(asignado)].copy()
+    filas["_kml_idx"] = filas["BD Area ID"].map(asignado)
+    unido = filas.merge(kml[["_kml_idx", "KML_Nombre", "geometry"]], on="_kml_idx", how="inner")
+    gdf = gpd.GeoDataFrame(unido, geometry="geometry", crs="EPSG:4326").reset_index(drop=True)
+    fuera = kml[~kml["_kml_idx"].isin(usados)].reset_index(drop=True)
+
+    avisos = []
+    sin_cruce_ambiguo = sorted(a for a in ambiguos if a not in asignado)
+    if sin_cruce_ambiguo:
+        avisos.append("área(s) con nombre repetido en el KML o en la tabla (no se cruzaron): "
+                      + ", ".join(sin_cruce_ambiguo[:5]))
+    return gdf, fuera, avisos
 
 
 def calcular_vecinos(gdf):
@@ -580,10 +718,11 @@ def descargar_kml(drive, url):
     return buffer.getvalue().decode("utf-8", errors="replace")
 
 
-def generar_mapa(gdf, propuestas, colores, fuera=None):
+def generar_mapa(gdf, propuestas, colores, fuera=None, barrios=None):
     """
     gdf: áreas de la tabla (columnas 'BD Area', 'BD Area ID', 'Rs 1', 'NBH', 'BD Actual' y propuestas).
     fuera: polígonos del KML que no están en la tabla (se dibujan en gris).
+    barrios: polígonos de la carpeta de barrios/NBH del KML (solo se dibuja su borde).
     """
     centro = gdf.geometry.union_all().centroid
     m = folium.Map(
@@ -620,6 +759,25 @@ def generar_mapa(gdf, propuestas, colores, fuera=None):
                 tooltip=tooltip,
             ).add_to(fg)
         fg.add_to(m)
+    if barrios is not None and len(barrios):
+        # Solo los barrios que tocan la zona dibujada, en un "pane" propio para que
+        # su borde quede siempre encima de los colores de los BDs
+        zona = gdf.geometry.union_all()
+        if fuera is not None and len(fuera):
+            zona = zona.union(fuera.geometry.union_all())
+        visibles = barrios[barrios.intersects(zona.envelope)]
+        if len(visibles):
+            folium.map.CustomPane("barrios", z_index=650).add_to(m)
+            fg = folium.FeatureGroup(name="Bordes de barrios (NBH)", show=True)
+            for _, row in visibles.iterrows():
+                folium.GeoJson(
+                    row["geometry"],
+                    style_function=lambda _x: {"fill": False, "color": BORDE_BARRIO,
+                                               "weight": 2.5, "dashArray": "6 4"},
+                    tooltip=f"<b>Barrio:</b> {escape(str(row['Barrio']))}",
+                    pane="barrios",
+                ).add_to(fg)
+            fg.add_to(m)
     folium.LayerControl().add_to(m)
     leyenda = ('<div style="position: fixed; top: 150px; right: 10px; max-height: 400px; overflow-y: auto;'
                ' border:2px solid grey; z-index:9999; font-size:14px; background-color:white; padding:10px;">'
@@ -690,8 +848,8 @@ def ejecutar_trabajo(job_id, token, cfg):
             elegibles = bds_actuales
 
         avisar(f"⏳ 2/5 Leyendo mapa KML… (inició {hora()})")
-        gdf_kml = leer_kml(descargar_kml(drive, kml_url))
-        gdf, gdf_fuera = cruzar_kml(gdf_kml, df)
+        gdf_kml, gdf_barrios = leer_kml(descargar_kml(drive, kml_url))
+        gdf, gdf_fuera, avisos_cruce = cruzar_kml(gdf_kml, df)
         if len(gdf) == 0:
             raise ErrorUsuario("Cruce fallido: los IDs/nombres del KML no coinciden con la tabla.")
         if len(gdf) < 0.5 * len(df):
@@ -707,7 +865,7 @@ def ejecutar_trabajo(job_id, token, cfg):
             if "BD Area" in df.columns else {a: a for a in areas}
         sin_poligono = [a for a in areas if a not in centroides]
         sin_vecinos = [a for a in areas if a in centroides and not vecinos.get(a)]
-        avisos = []
+        avisos = list(avisos_cruce)
         nbh = {}
         if cfg["modo"] == "nbh":
             col_nbh = next((c for c in COLUMNAS_NBH if c in df.columns), None)
@@ -820,7 +978,8 @@ def ejecutar_trabajo(job_id, token, cfg):
             gdf_mapa[nombre] = gdf_mapa["BD Area ID"].map(sol) if sol else "Sin Asignar"
         colores = {bd: COLORES[i % len(COLORES)] for i, bd in enumerate(sorted(set(bds_actuales) | set(elegibles)))}
         colores["Sin Asignar"] = "#000000"
-        mapa = generar_mapa(gdf_mapa, [n for n, _, _ in PROPUESTAS], colores, fuera=gdf_fuera)
+        mapa = generar_mapa(gdf_mapa, [n for n, _, _ in PROPUESTAS], colores, fuera=gdf_fuera,
+                            barrios=gdf_barrios)
         sufijo = " por NBH" if cfg["modo"] == "nbh" else ""
         nombre_archivo = f"Mapa Propuesta {ciudad}, {escenario}{sufijo}.html"
         ruta = f"/tmp/{uuid.uuid4().hex}.html"
